@@ -86,11 +86,19 @@ dòng như sau sẽ hiện ra:
 
 Bấm **Ctrl+C** để dừng. NetLens in ra bảng tổng kết, trong đó có số gói tin bị bỏ sót (`dropped`).
 
+Mặc định NetLens in **gọn**: mỗi tên miền chỉ báo `OPEN` một lần cho mỗi thiết bị
+(iPhone thường mở hàng chục kết nối tới cùng một nơi), dòng `CLOSE` chỉ hiện với kết nối
+có trên 10 KB dữ liệu, và khi bấm Ctrl+C sẽ có bảng **Top destinations** xếp theo dung lượng.
+
 Các tùy chọn hữu ích:
 
 ```powershell
-.\netlens.exe -v                    # hiện cả DNS, mDNS, DHCP, multicast
-.\netlens.exe -json > log.jsonl     # ghi sự kiện ra file JSON để phân tích sau
+.\netlens.exe -device iphone         # chỉ xem một thiết bị (khớp theo tên, IP hoặc MAC)
+.\netlens.exe -host instagram        # chỉ xem các kết nối tới tên miền/IP có chứa chữ này
+.\netlens.exe -min-bytes 0           # hiện CLOSE của mọi kết nối, kể cả rất nhỏ
+.\netlens.exe -dns                   # hiện thêm các lần hỏi DNS
+.\netlens.exe -v                     # hiện tất cả, kể cả DNS, mDNS, DHCP, multicast
+.\netlens.exe -json > log.jsonl      # ghi sự kiện ra file JSON để phân tích sau
 ```
 
 ## 5. Lỗi thường gặp

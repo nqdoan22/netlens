@@ -63,6 +63,11 @@ go run ./cmd/netlens -r testdata/sample.pcap
 go run ./cmd/netlens -r testdata/sample.pcap -json   # JSON Lines for other tools
 ```
 
+By default the output is compact: a destination is announced once per device,
+only connections that moved real data print a CLOSE line, and a "top
+destinations" table is printed when you stop with Ctrl+C. Use `-v` for the full
+firehose, or `-device` / `-host` to follow one device or site.
+
 ### Flags
 
 | Flag | Meaning |
@@ -71,7 +76,11 @@ go run ./cmd/netlens -r testdata/sample.pcap -json   # JSON Lines for other tool
 | `-r file` | analyze a pcap/pcapng file (e.g. saved by Wireshark) instead of capturing |
 | `-list` | list interfaces |
 | `-json` | print events as JSON Lines |
-| `-v` | also show local service traffic (DNS, mDNS, DHCP, multicast) |
+| `-device text` | only show one device (substring of its name, IP or MAC) |
+| `-host text` | only show destinations whose host name or IP contains the text |
+| `-dns` | also print DNS lookups (hidden by default) |
+| `-min-bytes n` | hide the CLOSE line of connections that moved fewer than `n` bytes (default 10240; `0` shows all) |
+| `-v` | show everything: every connection, DNS lookups, local service traffic (mDNS, DHCP, multicast) |
 | `-gateway ip` | this machine's address on the monitored network (excluded from devices) |
 
 Live capture is supported on Windows (Npcap) and Linux (AF_PACKET, needs root or

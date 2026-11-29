@@ -40,7 +40,11 @@ func run() error {
 		file     = flag.String("r", "", "read packets from a pcap/pcapng file instead of capturing live")
 		list     = flag.Bool("list", false, "list capturable interfaces and exit")
 		jsonOut  = flag.Bool("json", false, "print events as JSON Lines")
-		verbose  = flag.Bool("v", false, "also show local service traffic (DNS, mDNS, DHCP, multicast)")
+		verbose  = flag.Bool("v", false, "show everything: every connection, DNS lookups and local service traffic (mDNS, DHCP, multicast)")
+		device   = flag.String("device", "", "only show this device (substring of its name, IP or MAC)")
+		host     = flag.String("host", "", "only show destinations whose host name or IP contains this text")
+		showDNS  = flag.Bool("dns", false, "also print DNS lookups (hidden by default)")
+		minBytes = flag.Uint64("min-bytes", 10240, "hide the CLOSE line of connections that moved fewer bytes than this (0 shows all)")
 		gateway  = flag.String("gateway", "", "address of this machine on the monitored network, not reported as a device (default: the capture interface's IPv4 address, or 192.168.137.1 for files)")
 		showVers = flag.Bool("version", false, "print the version and exit")
 	)
@@ -78,17 +82,34 @@ func run() error {
 		bw := bufio.NewWriterSize(os.Stdout, 64<<10)
 		out, flush = bw, bw.Flush
 	}
-	var write func(engine.Event)
+	var (
+		write func(engine.Event)
+		text  *output.Text
+	)
 	if *jsonOut {
 		write = output.NewJSON(out).Write
 	} else {
-		write = output.NewText(out, *verbose).Write
+		text = output.NewText(out, output.Options{
+			Verbose: *verbose, Compact: !*verbose, ShowDNS: *showDNS, MinBytes: *minBytes,
+		})
+		write = text.Write
+	}
+	if filter := (output.Filter{Device: *device, Host: *host}); filter.Active() {
+		emit := write
+		write = func(ev engine.Event) {
+			if filter.Match(ev) {
+				emit(ev)
+			}
+		}
 	}
 
 	eng := engine.New(src.LinkType(), engine.Options{Gateway: gw}, write)
 	start := time.Now()
 	err = pump(ctx, src, eng, *file == "")
 	eng.Close()
+	if text != nil {
+		text.PrintTop(10)
+	}
 	if ferr := flush(); err == nil {
 		err = ferr
 	}
@@ -101,6 +122,7 @@ func usage() {
 
 Usage:
   netlens [-i auto|<interface>] [-json] [-v]   capture live (needs Npcap on Windows)
+  netlens -device iphone -host instagram       only one device and/or destination
   netlens -r capture.pcapng [-json] [-v]       analyze a capture file
   netlens -list                                list interfaces
 
