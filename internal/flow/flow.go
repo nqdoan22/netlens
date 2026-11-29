@@ -114,6 +114,15 @@ func NewTracker() *Tracker {
 	return &Tracker{Timeouts: DefaultTimeouts, flows: make(map[Key]*Flow)}
 }
 
+// Each calls fn for every flow that has not been closed yet.
+func (t *Tracker) Each(fn func(*Flow)) {
+	for _, f := range t.flows {
+		if !f.Closed() {
+			fn(f)
+		}
+	}
+}
+
 // Len returns the number of active flows.
 func (t *Tracker) Len() int { return len(t.flows) }
 

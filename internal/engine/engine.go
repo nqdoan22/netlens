@@ -6,6 +6,7 @@ package engine
 import (
 	"net"
 	"net/netip"
+	"sort"
 	"time"
 
 	"github.com/gopacket/gopacket"
@@ -124,6 +125,30 @@ func (e *Engine) Tick(now time.Time) {
 // Close ends all open flows. Call it once when the capture stops.
 func (e *Engine) Close() {
 	e.flows.Flush()
+}
+
+// Snapshot is the engine's current state: what is connected and open right now.
+type Snapshot struct {
+	Stats   Stats         `json:"stats"`
+	Devices []*DeviceInfo `json:"devices"`
+	Flows   []*FlowInfo   `json:"flows"` // open connections, local chatter excluded
+}
+
+// Snapshot captures the current devices and open flows. Like every Engine
+// method it must be called from the goroutine that feeds the engine.
+func (e *Engine) Snapshot() Snapshot {
+	snap := Snapshot{Stats: e.Stats(), Devices: []*DeviceInfo{}, Flows: []*FlowInfo{}}
+	for _, d := range e.devs.All() {
+		snap.Devices = append(snap.Devices, deviceInfo(d))
+	}
+	sort.Slice(snap.Devices, func(i, j int) bool { return snap.Devices[i].IP < snap.Devices[j].IP })
+	e.flows.Each(func(f *flow.Flow) {
+		if info := e.flowInfo(f, ""); !info.IsLocalChatter() {
+			snap.Flows = append(snap.Flows, info)
+		}
+	})
+	sort.Slice(snap.Flows, func(i, j int) bool { return snap.Flows[i].ID < snap.Flows[j].ID })
+	return snap
 }
 
 // Stats returns a snapshot of the counters.

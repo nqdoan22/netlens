@@ -16,3 +16,8 @@ internal/**/testdata/fuzz/
 .idea/
 .DS_Store
 Thumbs.db
+
+# History databases
+*.db
+*.db-wal
+*.db-shm

@@ -30,10 +30,11 @@ type Event struct {
 
 // DeviceInfo describes a local device.
 type DeviceInfo struct {
-	IP       string `json:"ip"`
-	MAC      string `json:"mac,omitempty"`
-	Hostname string `json:"hostname,omitempty"`
-	Label    string `json:"label"`
+	IP       string    `json:"ip"`
+	MAC      string    `json:"mac,omitempty"`
+	Hostname string    `json:"hostname,omitempty"`
+	Label    string    `json:"label"`
+	LastSeen time.Time `json:"last_seen"`
 }
 
 // DNSInfo describes a DNS response.
@@ -67,6 +68,18 @@ type FlowInfo struct {
 	Reason     string    `json:"reason,omitempty"`
 }
 
+// IsLocalChatter reports whether the flow is local service traffic (DNS to the
+// hotspot's resolver, mDNS, DHCP, SSDP, ...) or multicast/broadcast. It is not
+// a connection to a destination the user would care about.
+func (f *FlowInfo) IsLocalChatter() bool {
+	switch f.App {
+	case "dns", "mdns", "dhcp", "ssdp", "llmnr", "netbios":
+		return true
+	}
+	srv := f.ServerAddr()
+	return srv.IsMulticast() || srv.IsUnspecified() || srv == netip.AddrFrom4([4]byte{255, 255, 255, 255})
+}
+
 // ServerAddr returns the server endpoint's address.
 func (f *FlowInfo) ServerAddr() netip.Addr {
 	ap, err := netip.ParseAddrPort(f.Server)
@@ -77,7 +90,7 @@ func (f *FlowInfo) ServerAddr() netip.Addr {
 }
 
 func deviceInfo(d *device.Device) *DeviceInfo {
-	return &DeviceInfo{IP: d.IP.String(), MAC: d.MAC, Hostname: d.Hostname, Label: d.Label()}
+	return &DeviceInfo{IP: d.IP.String(), MAC: d.MAC, Hostname: d.Hostname, Label: d.Label(), LastSeen: d.LastSeen}
 }
 
 func (e *Engine) dnsInfo(client netip.Addr, m *proto.DNSMessage) *DNSInfo {

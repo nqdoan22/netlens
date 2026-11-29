@@ -193,18 +193,7 @@ func (t *Text) PrintTop(n int) {
 }
 
 func (t *Text) visible(f *engine.FlowInfo) bool {
-	if t.opts.Verbose {
-		return true
-	}
-	switch f.App {
-	case "dns", "mdns", "dhcp", "ssdp", "llmnr", "netbios":
-		return false
-	}
-	srv := f.ServerAddr()
-	if srv.IsMulticast() || srv.IsUnspecified() || srv == broadcast {
-		return false
-	}
-	return true
+	return t.opts.Verbose || !f.IsLocalChatter()
 }
 
 func dest(f *engine.FlowInfo) string {

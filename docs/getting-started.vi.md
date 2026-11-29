@@ -86,6 +86,37 @@ dòng như sau sẽ hiện ra:
 
 Bấm **Ctrl+C** để dừng. NetLens in ra bảng tổng kết, trong đó có số gói tin bị bỏ sót (`dropped`).
 
+## 4b. Dashboard (giao diện web)
+
+Khi chạy, NetLens cũng mở một **dashboard** tại http://localhost:8080. Mở địa chỉ đó
+bằng trình duyệt trên chính laptop:
+
+| Trang | Xem được gì |
+|---|---|
+| **Overview** | Số thiết bị, số kết nối, dung lượng tải xuống/tải lên; biểu đồ lưu lượng theo thời gian; top tên miền; từng thiết bị |
+| **Live** | Các kết nối đang mở, cập nhật mỗi giây, xếp theo dung lượng |
+| **Destinations** | Mọi tên miền đã kết nối tới. Bấm vào một dòng để xem các kết nối của nó |
+| **History** | Danh sách kết nối đã kết thúc, tìm theo tên miền, có phân trang |
+| **DNS** | Thiết bị đã hỏi những tên miền nào |
+
+Phía trên có bộ chọn **khoảng thời gian** và **thiết bị** áp dụng cho cả trang. Nút
+**Theme** đổi giữa sáng/tối. Biểu đồ có nút *Show as table* để xem số liệu dạng bảng.
+
+Dữ liệu được lưu vào file `%AppData%\NetLens\netlens.db` và giữ 30 ngày, nên lần sau
+mở lại vẫn xem được lịch sử. Một số tùy chọn:
+
+```powershell
+.\netlens.exe -q                    # chỉ chạy dashboard, không in ra terminal
+.\netlens.exe -web ""               # tắt dashboard và không lưu lịch sử
+.\netlens.exe -web 127.0.0.1:9000   # đổi cổng nếu 8080 đã bị dùng
+.\netlens.exe -retain-days 7        # chỉ giữ lịch sử 7 ngày
+.\netlens.exe -r testdata\sample.pcap -web 127.0.0.1:8080   # xem file mẫu trên dashboard
+```
+
+**Lưu ý bảo mật:** dashboard không có mật khẩu và chỉ nghe trên `127.0.0.1` nên chỉ
+laptop của bạn mở được. Đừng đổi sang `-web 0.0.0.0:8080` trừ khi bạn hiểu rằng mọi
+thiết bị trong mạng có thể xem được dữ liệu.
+
 Mặc định NetLens in **gọn**: mỗi tên miền chỉ báo `OPEN` một lần cho mỗi thiết bị
 (iPhone thường mở hàng chục kết nối tới cùng một nơi), dòng `CLOSE` chỉ hiện với kết nối
 có trên 10 KB dữ liệu, và khi bấm Ctrl+C sẽ có bảng **Top destinations** xếp theo dung lượng.
@@ -110,6 +141,8 @@ Các tùy chọn hữu ích:
 | Không bật được hotspot / mục *Share over Wi-Fi* bị mờ | Card Wi-Fi không phát được khi đang kết nối Wi-Fi. Thử cập nhật driver card Wi-Fi, chọn *Network band: Any*, hoặc dùng USB Wi-Fi rời. |
 | Có dòng DNS nhưng ít dòng OPEN | Nhiều app dùng QUIC (UDP) cho video. Các kết nối QUIC vẫn hiện, với tên lấy từ DNS. |
 | Một số kết nối chỉ có IP, không có tên miền | App dùng DNS mã hóa (DoH) hoặc Encrypted Client Hello. Đây là giới hạn đã biết. |
+| `dashboard cannot listen on 127.0.0.1:8080` | Cổng 8080 đang bị chương trình khác dùng. Chạy lại với `-web 127.0.0.1:9000` |
+| Dashboard báo *No devices yet* | Chưa có thiết bị nào kết nối vào hotspot và mở kết nối. Thử mở một trang web trên iPhone. |
 | Không thấy traffic của iPhone | Kiểm tra iPhone có đang ở `NetLens-Hotspot` không, và đã tắt Wi-Fi Assist chưa (mục 3) |
 
 ## 6. Ghi lại traffic để gửi cho người khác xem

@@ -1,6 +1,9 @@
 // Command netlens watches the traffic of devices connected to a monitored
 // network (typically a Windows Mobile Hotspot) and reports, per device, which
 // hosts they talk to, over which protocol, and how much data they exchange.
+//
+// It prints to the terminal and, unless disabled, stores history in SQLite and
+// serves a live dashboard on http://localhost:8080.
 package main
 
 import (
@@ -10,18 +13,23 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/gopacket/gopacket"
 
+	"github.com/nqdoan22/netlens/internal/api"
 	"github.com/nqdoan22/netlens/internal/capture"
 	"github.com/nqdoan22/netlens/internal/engine"
 	"github.com/nqdoan22/netlens/internal/output"
+	"github.com/nqdoan22/netlens/internal/store"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -39,10 +47,14 @@ func run() error {
 		iface    = flag.String("i", "auto", `interface to capture from: a name or description from -list, or "auto" for the Windows Mobile Hotspot adapter`)
 		file     = flag.String("r", "", "read packets from a pcap/pcapng file instead of capturing live")
 		list     = flag.Bool("list", false, "list capturable interfaces and exit")
+		web      = flag.String("web", "127.0.0.1:8080", `dashboard address; "" turns the dashboard off. With -r the dashboard starts only if -web is given`)
+		dbPath   = flag.String("db", "", "history database file (default: NetLens/netlens.db in your user config folder; in memory with -r)")
+		retain   = flag.Int("retain-days", 30, "delete stored history older than this many days (0 keeps everything)")
+		quiet    = flag.Bool("q", false, "no terminal output (use with the dashboard)")
 		jsonOut  = flag.Bool("json", false, "print events as JSON Lines")
 		verbose  = flag.Bool("v", false, "show everything: every connection, DNS lookups and local service traffic (mDNS, DHCP, multicast)")
-		device   = flag.String("device", "", "only show this device (substring of its name, IP or MAC)")
-		host     = flag.String("host", "", "only show destinations whose host name or IP contains this text")
+		device   = flag.String("device", "", "only print this device (substring of its name, IP or MAC)")
+		host     = flag.String("host", "", "only print destinations whose host name or IP contains this text")
 		showDNS  = flag.Bool("dns", false, "also print DNS lookups (hidden by default)")
 		minBytes = flag.Uint64("min-bytes", 10240, "hide the CLOSE line of connections that moved fewer bytes than this (0 shows all)")
 		gateway  = flag.String("gateway", "", "address of this machine on the monitored network, not reported as a device (default: the capture interface's IPv4 address, or 192.168.137.1 for files)")
@@ -58,11 +70,14 @@ func run() error {
 	case *list:
 		return listInterfaces()
 	}
+	set := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	src, gw, err := openSource(*file, *iface)
+	replay := *file != ""
+	src, gw, desc, err := openSource(*file, *iface)
 	if err != nil {
 		return err
 	}
@@ -76,36 +91,122 @@ func run() error {
 		gw = capture.HotspotGateway // capture files are usually recorded on the hotspot
 	}
 
+	// ---- storage and dashboard ----
+	webOn := *web != "" && (!replay || set["web"])
+	var (
+		st  *store.Store
+		hub *api.Hub
+		srv *api.Server
+		ln  net.Listener
+	)
+	if webOn || set["db"] {
+		path := *dbPath
+		switch {
+		case path == "" && replay:
+			path = ":memory:"
+		case path == "":
+			if path, err = defaultDBPath(); err != nil {
+				return err
+			}
+		}
+		if path != ":memory:" {
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				return fmt.Errorf("creating the database folder: %w", err)
+			}
+		}
+		if st, err = store.Open(path); err != nil {
+			return err
+		}
+		defer st.Close()
+		if path == ":memory:" {
+			fmt.Fprintln(os.Stderr, "History is kept in memory only (it is lost when netlens exits).")
+		} else {
+			fmt.Fprintf(os.Stderr, "History: %s\n", path)
+			if *retain > 0 {
+				go purgeLoop(ctx, st, time.Duration(*retain)*24*time.Hour)
+			}
+		}
+	}
+	if webOn {
+		if ln, err = api.Listen(*web); err != nil {
+			return err
+		}
+		hub = api.NewHub()
+		mode, storage := "live", "file"
+		if replay {
+			mode = "replay"
+		}
+		if st != nil && *dbPath == "" && replay {
+			storage = "memory"
+		}
+		srv = api.New(api.Config{
+			Store: st, Hub: hub,
+			Info: api.Info{Version: version, Mode: mode, Interface: desc, Storage: storage, Started: time.Now()},
+		}, ln)
+		announceDashboard(ln.Addr())
+	}
+
+	// ---- event sinks ----
 	var out io.Writer = os.Stdout
 	flush := func() error { return nil }
-	if *file != "" { // replaying a file: buffer output, nobody is watching it live
+	if replay { // reading a file: buffer output, nobody is watching it live
 		bw := bufio.NewWriterSize(os.Stdout, 64<<10)
 		out, flush = bw, bw.Flush
 	}
 	var (
-		write func(engine.Event)
-		text  *output.Text
+		terminal func(engine.Event)
+		text     *output.Text
 	)
-	if *jsonOut {
-		write = output.NewJSON(out).Write
-	} else {
+	switch {
+	case *quiet:
+	case *jsonOut:
+		terminal = output.NewJSON(out).Write
+	default:
 		text = output.NewText(out, output.Options{
 			Verbose: *verbose, Compact: !*verbose, ShowDNS: *showDNS, MinBytes: *minBytes,
 		})
-		write = text.Write
+		terminal = text.Write
 	}
-	if filter := (output.Filter{Device: *device, Host: *host}); filter.Active() {
-		emit := write
-		write = func(ev engine.Event) {
+	// The filters narrow what is printed; the dashboard and database always see everything.
+	if filter := (output.Filter{Device: *device, Host: *host}); filter.Active() && terminal != nil {
+		printTo := terminal
+		terminal = func(ev engine.Event) {
 			if filter.Match(ev) {
-				emit(ev)
+				printTo(ev)
 			}
 		}
 	}
+	emit := func(ev engine.Event) {
+		if terminal != nil {
+			terminal(ev)
+		}
+		if st != nil {
+			st.Enqueue(ev)
+		}
+		if hub != nil {
+			hub.Publish(ev)
+		}
+	}
 
-	eng := engine.New(src.LinkType(), engine.Options{Gateway: gw}, write)
+	eng := engine.New(src.LinkType(), engine.Options{Gateway: gw}, emit)
+	var serverDone sync.WaitGroup
+	if srv != nil {
+		serverDone.Add(1)
+		go func() {
+			defer serverDone.Done()
+			if err := srv.Serve(ctx, ln); err != nil {
+				fmt.Fprintln(os.Stderr, "netlens: dashboard stopped:", err)
+			}
+		}()
+	}
+
 	start := time.Now()
-	err = pump(ctx, src, eng, *file == "")
+	err = pump(ctx, src, eng, !replay, func(now time.Time) {
+		eng.Tick(now)
+		if hub != nil {
+			hub.Tick(eng.Snapshot())
+		}
+	})
 	eng.Close()
 	if text != nil {
 		text.PrintTop(10)
@@ -114,6 +215,15 @@ func run() error {
 		err = ferr
 	}
 	printSummary(eng.Stats(), src, time.Since(start))
+
+	if replay && srv != nil && err == nil && ctx.Err() == nil {
+		st.Flush()
+		hub.Tick(eng.Snapshot())
+		fmt.Fprintln(os.Stderr, "Replay finished. The dashboard keeps running; press Ctrl+C to quit.")
+		<-ctx.Done()
+	}
+	stop()
+	serverDone.Wait()
 	return err
 }
 
@@ -121,9 +231,12 @@ func usage() {
 	fmt.Fprint(os.Stderr, `NetLens: see which hosts the devices on your network talk to.
 
 Usage:
-  netlens [-i auto|<interface>] [-json] [-v]   capture live (needs Npcap on Windows)
-  netlens -device iphone -host instagram       only one device and/or destination
-  netlens -r capture.pcapng [-json] [-v]       analyze a capture file
+  netlens                                      capture on the Windows hotspot; dashboard at http://localhost:8080
+  netlens -q                                   same, without terminal output
+  netlens -web ""                              terminal only, no dashboard or history
+  netlens -device iphone -host instagram       only print one device and/or destination
+  netlens -r capture.pcapng                    analyze a capture file in the terminal
+  netlens -r capture.pcapng -web 127.0.0.1:8080   ...and explore it in the dashboard
   netlens -list                                list interfaces
 
 Flags:
@@ -156,33 +269,77 @@ func listInterfaces() error {
 	return nil
 }
 
-// openSource opens the capture file or live interface and returns the address
-// of this machine on the captured network, if known.
-func openSource(file, iface string) (capture.Source, netip.Addr, error) {
+// openSource opens the capture file or live interface. It returns the address of
+// this machine on the captured network (if known) and a description of the source.
+func openSource(file, iface string) (capture.Source, netip.Addr, string, error) {
 	if file != "" {
 		src, err := capture.OpenFile(file)
-		return src, netip.Addr{}, err
+		return src, netip.Addr{}, filepath.Base(file), err
 	}
 	ifaces, err := capture.ListInterfaces()
 	if err != nil {
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, "", err
 	}
 	var target capture.Interface
 	if iface == "auto" {
 		var ok bool
 		if target, ok = capture.FindHotspot(ifaces); !ok {
-			return nil, netip.Addr{}, errors.New("no Windows Mobile Hotspot adapter found: turn on Settings > Network & internet > Mobile hotspot, or pick an interface with -i (see -list)")
+			return nil, netip.Addr{}, "", errors.New("no Windows Mobile Hotspot adapter found: turn on Settings > Network & internet > Mobile hotspot, or pick an interface with -i (see -list)")
 		}
 	} else if target, err = capture.Find(ifaces, iface); err != nil {
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, "", err
 	}
 	src, err := capture.OpenLive(target.Name)
 	if err != nil {
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, "", err
 	}
 	gw, _ := target.IPv4()
-	fmt.Fprintf(os.Stderr, "Capturing on %s (%s). Press Ctrl+C to stop.\n", target.Description, target.Name)
-	return src, gw, nil
+	desc := target.Description
+	if desc == "" {
+		desc = target.Name
+	}
+	fmt.Fprintf(os.Stderr, "Capturing on %s (%s). Press Ctrl+C to stop.\n", desc, target.Name)
+	return src, gw, desc, nil
+}
+
+func defaultDBPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("finding a place for the history database (%w): pass -db <file>", err)
+	}
+	return filepath.Join(dir, "NetLens", "netlens.db"), nil
+}
+
+// announceDashboard prints the dashboard URL, and warns when it is reachable
+// from other machines: the dashboard has no login.
+func announceDashboard(addr net.Addr) {
+	ap, err := netip.ParseAddrPort(addr.String())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Dashboard: http://%s\n", addr)
+		return
+	}
+	if ap.Addr().IsLoopback() {
+		fmt.Fprintf(os.Stderr, "Dashboard: http://localhost:%d\n", ap.Port())
+		return
+	}
+	fmt.Fprintf(os.Stderr, "Dashboard: http://%s\n", ap)
+	fmt.Fprintln(os.Stderr, "WARNING: the dashboard has no login. Anyone who can reach that address can see your devices' traffic.")
+}
+
+// purgeLoop deletes history older than keep, now and then hourly.
+func purgeLoop(ctx context.Context, st *store.Store, keep time.Duration) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		if _, err := st.Purge(ctx, time.Now().Add(-keep)); err != nil && ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "netlens: purging old history:", err)
+		}
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 type frame struct {
@@ -192,7 +349,8 @@ type frame struct {
 
 // pump reads frames on one goroutine and analyzes them on the caller's, so a
 // slow consumer (e.g. a terminal) does not stall the capture driver's buffer.
-func pump(ctx context.Context, src capture.Source, eng *engine.Engine, live bool) error {
+// For live captures onTick runs once a second on the analysis goroutine.
+func pump(ctx context.Context, src capture.Source, eng *engine.Engine, live bool, onTick func(time.Time)) error {
 	frames := make(chan frame, 8192)
 	readErr := make(chan error, 1)
 	go func() {
@@ -236,7 +394,7 @@ func pump(ctx context.Context, src capture.Source, eng *engine.Engine, live bool
 			}
 			eng.Process(fr.data, fr.ci)
 		case now := <-tick:
-			eng.Tick(now)
+			onTick(now)
 		}
 	}
 }
